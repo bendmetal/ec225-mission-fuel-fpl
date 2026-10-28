@@ -253,6 +253,23 @@
 
   .fuel-cap-note { margin-top: 6px; font-size: 11px; line-height: 1.5; color: #7d8590; }
   .fuel-cap-note.capped { color: #fbbf24; }
+  .fuel-auto-row { margin-top: 10px; }
+  .fuel-auto-extras { display: none; margin-top: 8px; gap: 10px; flex-wrap: wrap; }
+  .fuel-auto-extras.show { display: flex; }
+  .fuel-extra { flex: 1 1 140px; }
+  .fuel-auto-sub { flex: 1 1 100%; font-size: 11px; line-height: 1.5; color: #7d8590; }
+  .fuel-req { margin-top: 8px; font-size: 12.5px; line-height: 1.55; }
+  .fuel-req:empty { display: none; }
+  .fuel-req table { width: 100%; border-collapse: collapse; }
+  .fuel-req td { padding: 2px 0; }
+  .fuel-req td.v { text-align: right; font-weight: 600; white-space: nowrap; }
+  .fuel-req tr.tot td { border-top: 1px solid #374151; padding-top: 4px; }
+  .fuel-req .kg { color: #7d8590; font-weight: 400; font-size: 11px; }
+  .fuel-req .fr-note { margin-top: 4px; font-size: 11px; color: #7d8590; }
+  .fuel-req .fr-err { color: #ef4444; }
+  .fuel-req .fr-warn { color: #fbbf24; }
+  .fuel-locked input { opacity: .75; }
+  .fuel-locked button { opacity: .4; pointer-events: none; }
 
   .beta-tag {
     display: inline-block; padding: 1px 6px; border-radius: 4px;
@@ -552,8 +569,8 @@
     </div>
 
     <div class="field">
-      <label>Fuel on Board at Takeoff</label>
-      <div class="weight-pair">
+      <label>Fuel on Board at Takeoff <span id="fuel-auto-tag" style="text-transform:none;letter-spacing:0;color:#6b7280;"></span></label>
+      <div class="weight-pair" id="fuel-pair">
         <div class="weight-unit emphasis-unit">
           <div class="weight-unit-label">lb</div>
           <div class="stepper">
@@ -572,6 +589,27 @@
         </div>
       </div>
       <div class="fuel-cap-note" id="fuel-cap-note"></div>
+      <div class="equip-row fuel-auto-row"><input type="checkbox" id="fuel-auto" onchange="onFuelAutoToggle()"><label for="fuel-auto">Calculate fuel for this route</label></div>
+      <div class="fuel-auto-extras" id="fuel-auto-extras">
+        <div class="fuel-extra">
+          <div class="weight-unit-label">Taxi fuel, lb</div>
+          <div class="stepper">
+            <button onclick="stepPlainLb('taxi-lb',-10)">&minus;</button>
+            <input type="number" id="taxi-lb" value="0" step="10" min="0">
+            <button onclick="stepPlainLb('taxi-lb',10)">+</button>
+          </div>
+        </div>
+        <div class="fuel-extra">
+          <div class="weight-unit-label">Contingency, lb</div>
+          <div class="stepper">
+            <button onclick="stepPlainLb('cont-lb',-50)">&minus;</button>
+            <input type="number" id="cont-lb" value="0" step="50" min="0">
+            <button onclick="stepPlainLb('cont-lb',50)">+</button>
+          </div>
+        </div>
+        <div class="fuel-auto-sub">Tap <strong>Run Mission Plan</strong> to fill in Fuel on Board. Contingency is carried and landed with, on top of the reserve. Taxi is burned before takeoff, so it is added as ramp fuel.</div>
+      </div>
+      <div class="fuel-req" id="fuel-req"></div>
     </div>
 
     <div class="field">
@@ -1847,6 +1885,14 @@ function fmtTime(min){
 }
 
 function runPlanner(){
+  // "Calculate fuel for this route": work out the fuel first and write it into
+  // Fuel on Board, so the plan below is the plan for that fuel load -- the
+  // burn-down, the reserve check and the GWT check all then describe exactly
+  // the number the pilot is shown. When it can't produce a number the field is
+  // left alone and the reason is shown under it.
+  if (fuelAutoOn()) showFuelReq(computeFuelForRoute());
+  else showFuelReq(null);
+
   const hp = parseFloat(document.getElementById('hp').value);
   const oat = parseFloat(document.getElementById('oat').value);
   const wind = parseFloat(document.getElementById('wind').value);
@@ -2152,8 +2198,9 @@ const EC225_APP_ID         = 'ec225-mission-fuel-fpl';
 const EC225_SUPPORTS_ROUTE = true;
 
 const EC225_FLIGHT_FIELDS = ['maxgwt-lb','maxgwt-kg','dep-id','dep-elev','dep-oat',
-  'roc','hp','oat','dist','wind','zfw-lb','zfw-kg','payload-lb','payload-kg','fuel-lb','fuel-kg'];
-const EC225_FLIGHT_CHECKS = ['eqHoist','eqTanks','fcop-margin'];
+  'roc','hp','oat','dist','wind','zfw-lb','zfw-kg','payload-lb','payload-kg','fuel-lb','fuel-kg',
+  'taxi-lb','cont-lb'];
+const EC225_FLIGHT_CHECKS = ['eqHoist','eqTanks','fcop-margin','fuel-auto'];
 
 function ec225FlightObject(){
   const fields = {}, checks = {};
@@ -2292,6 +2339,7 @@ function ec225ApplyFlight(d){
     e.checked = !!d.checks[id];
     n++;
   });
+  try { applyFuelAutoUI(); } catch (e) {}   // a file saved with "calculate fuel" on shows its blocks
   if (d.toggles){
     if ((d.toggles.category === 'A' || d.toggles.category === 'B') && typeof setCategory === 'function')
       setCategory(d.toggles.category);
@@ -2569,6 +2617,221 @@ function ec225RestoreExtra(x){
 }
 function ec225Recompute(){ /* button-driven app: never auto-run a plan on restore */ }
 ec225InitSticky();
+try { applyFuelAutoUI(); } catch (e) {}   // restored "calculate fuel" state shows its blocks
+
+// ===================================================================
+// Calculate fuel for this route (added 2026-10-28, Greg)
+// -------------------------------------------------------------------
+// Finds the LEAST takeoff fuel that flies the loaded route and lands with
+//     reserve (20 or 30 min, at the final leg's burn rate -- the same test
+//     the planner already applies) + the pilot's contingency.
+// It has to search rather than add up: more fuel is more weight, and more
+// weight burns more, so trip fuel depends on the answer. The planner itself
+// is run for each trial load, so the number shown is the one the burn-down
+// below will agree with, row for row. Bisection to well under 1 lb, then
+// rounded UP to the next 10 lb and re-checked.
+// Taxi fuel is burned before takeoff: it is NOT carried in the flight, it is
+// added on top as ramp fuel, and ramp fuel is what must fit in the tanks.
+// No result rather than a guess: if the route leaves the charted envelope, or
+// needs more fuel than the tanks hold, the pilot is told why and the field is
+// not touched.
+// ===================================================================
+function fuelAutoOn(){
+  const cb = document.getElementById('fuel-auto');
+  return !!(cb && cb.checked);
+}
+
+function stepPlainLb(id, delta){
+  const e = document.getElementById(id);
+  if (!e) return;
+  e.value = Math.max(0, (parseFloat(e.value) || 0) + delta);
+  try { ec225SaveInputs(); } catch (err) {}
+}
+
+function applyFuelAutoUI(){
+  const on = fuelAutoOn();
+  const extras = document.getElementById('fuel-auto-extras');
+  const pair = document.getElementById('fuel-pair');
+  const tag = document.getElementById('fuel-auto-tag');
+  const lb = document.getElementById('fuel-lb'), kg = document.getElementById('fuel-kg');
+  if (extras) extras.classList.toggle('show', on);
+  if (pair) pair.classList.toggle('fuel-locked', on);
+  if (lb) lb.readOnly = on;
+  if (kg) kg.readOnly = on;
+  if (tag) tag.innerHTML = on ? '(calculated for the route)' : '';
+}
+
+function onFuelAutoToggle(){
+  applyFuelAutoUI();
+  if (!fuelAutoOn()) showFuelReq(null);   // the number stays in the field, now editable
+}
+
+// Reads the same inputs runPlanner() does and returns either
+//   { ok:true, fuelLb, tripLb, reserveLb, contLb, landLb, taxiLb, rampLb, capLb,
+//     towKg, maxGwtKg, overGwtLb, reserveMinutes }
+// or { ok:false, reason, ... }.
+function computeFuelForRoute(){
+  const num = id => parseFloat(document.getElementById(id).value);
+  const hp = num('hp'), oat = num('oat'), wind = num('wind'), dist = num('dist');
+  const zfwKg = num('zfw-kg'), payloadKg = num('payload-kg') || 0;
+  const maxGwtKg = num('maxgwt-kg');
+  const hoist = document.getElementById('eqHoist').checked;
+  const tanks = document.getElementById('eqTanks').checked;
+  const reserveMinutes = rules === 'IFR' ? 30 : 20;
+  const depElevFt = num('dep-elev'), depOatC = num('dep-oat'), roc = num('roc');
+  const taxiLb = Math.max(0, num('taxi-lb') || 0);
+  const contLb = Math.max(0, num('cont-lb') || 0);
+  const capLb = fuelCapLb();
+  const dryKg = zfwKg + payloadKg;
+
+  if ([hp, oat, wind, dist, zfwKg, maxGwtKg].some(v => isNaN(v)) || !(dist > 0)){
+    return { ok:false, reason:'inputs' };
+  }
+
+  const contKg = contLb / KG_TO_LB;
+  function trial(fuelKg){
+    const r = runMission({
+      hp, oat, wind, distanceNm: dist,
+      startWeightKg: dryKg + fuelKg, startFuelKg: fuelKg,
+      reserveMinutes, maxGwtKg, hoist, tanks,
+      depElevFt, depOatC, roc,
+      legs: FPL_LEGS
+    });
+    const last = r.rows[r.rows.length - 1];
+    const ok = r.stopReason === 'arrived' && r.reserveKg != null && last
+            && last.fuelKg >= r.reserveKg + contKg - 1e-9;
+    return { ok, r, last };
+  }
+
+  // Upper bound: ramp fuel (takeoff + taxi) must fit in the tanks.
+  const maxTakeoffLb = capLb - taxiLb;
+  if (maxTakeoffLb <= 0) return { ok:false, reason:'taxi', capLb, taxiLb };
+
+  let hiKg = maxTakeoffLb / KG_TO_LB;
+  let top = trial(hiKg);
+  if (!top.ok){
+    const why = top.r.stopReason;
+    if (why === 'envelope' || why === 'climb-envelope' || why === 'nogs'){
+      // Heavy can fall off the chart where lighter would not. Step down to
+      // find a load that does work before giving up.
+      let found = null, tooLittle = false;
+      for (let lb = maxTakeoffLb - 200; lb > 0; lb -= 200){
+        const t = trial(lb / KG_TO_LB);
+        if (t.ok){ found = lb; top = t; break; }
+        if (t.r.stopReason === 'reserve' || (t.r.stopReason === 'arrived')){ tooLittle = true; break; }   // now simply too little fuel
+      }
+      // Heavy enough to make the trip = off the top of the charts; light
+      // enough to be on them = not enough fuel. That is a weight problem.
+      if (found === null) return { ok:false, reason: why === 'nogs' ? 'nogs' : (tooLittle ? 'heavy' : 'envelope'), capLb, taxiLb };
+      hiKg = found / KG_TO_LB;
+    } else if (top.r.stopReason === 'arrived' && top.r.reserveKg == null){
+      return { ok:false, reason:'climb-only', capLb, taxiLb };
+    } else {
+      // Not enough even with full tanks. Say how much it WOULD take, if the
+      // charts allow it, so the shortfall is a number rather than a shrug.
+      let needLb = null;
+      for (let lb = maxTakeoffLb + 250; lb <= maxTakeoffLb + 6000; lb += 250){
+        const t = trial(lb / KG_TO_LB);
+        if (t.ok){ needLb = lb; break; }
+        if (t.r.stopReason === 'envelope' || t.r.stopReason === 'climb-envelope' || t.r.stopReason === 'nogs') break;
+      }
+      if (needLb !== null){
+        let lo = (needLb - 250) / KG_TO_LB, hi = needLb / KG_TO_LB;
+        for (let i = 0; i < 30; i++){ const m = (lo + hi) / 2; if (trial(m).ok) hi = m; else lo = m; }
+        needLb = Math.ceil(hi * KG_TO_LB / 10) * 10;
+      }
+      return { ok:false, reason:'capacity', capLb, taxiLb, maxTakeoffLb, needLb, reserveMinutes };
+    }
+  }
+
+  // Bisection: lo always short, hi always enough.
+  let loKg = 0, hiOk = hiKg;
+  if (trial(0).ok) hiOk = 0;            // degenerate: zero-length or zero-burn route
+  for (let i = 0; i < 40 && hiOk - loKg > 0.05; i++){
+    const m = (loKg + hiOk) / 2;
+    if (trial(m).ok) hiOk = m; else loKg = m;
+  }
+  // Round UP to the next 10 lb, then prove the rounded number still works --
+  // tested exactly as the planner will fly it. Writing lb into Fuel on Board
+  // sets the kg field to the WHOLE kg (syncFuelFromLb), and the planner runs
+  // on the kg field; 1,710 lb becomes 776 kg = 1,710.8 lb. Checking the
+  // un-rounded 1,710 lb instead once returned 1,720 when 1,710 already worked.
+  // (Caught by the minimum-fuel test, 2026-10-28.)
+  const asFlown = lb => Math.round(wtLbToKg(lb));
+  let fuelLb = Math.ceil(hiOk * KG_TO_LB / 10) * 10 - 10;
+  if (fuelLb < 0) fuelLb = 0;
+  let fin = trial(asFlown(fuelLb));
+  for (let k = 0; k < 6 && !fin.ok; k++){ fuelLb += 10; fin = trial(asFlown(fuelLb)); }
+  if (!fin.ok) return { ok:false, reason:'solve', capLb, taxiLb };
+  if (fuelLb > maxTakeoffLb) return { ok:false, reason:'capacity', capLb, taxiLb, maxTakeoffLb, needLb: fuelLb, reserveMinutes };
+
+  const fuelKgSet = asFlown(fuelLb);
+  const landLb = fin.last.fuelKg * KG_TO_LB;
+  const towKg = dryKg + fuelKgSet;
+  return {
+    ok: true, fuelLb, reserveMinutes,
+    tripLb: fuelKgSet * KG_TO_LB - landLb,
+    reserveLb: fin.r.reserveKg * KG_TO_LB,
+    contLb, landLb, taxiLb,
+    rampLb: fuelLb + taxiLb, capLb,
+    towKg, maxGwtKg,
+    overGwtLb: Math.max(0, (towKg - maxGwtKg) * KG_TO_LB)
+  };
+}
+
+function showFuelReq(res){
+  const el = document.getElementById('fuel-req');
+  if (!el) return;
+  if (!res){ el.innerHTML = ''; return; }
+  const lb = v => Math.round(v).toLocaleString() + ' lb';
+  const kg = v => '<span class="kg"> / ' + Math.round(v / KG_TO_LB).toLocaleString() + ' kg</span>';
+  if (!res.ok){
+    const msg = {
+      inputs: 'Fill in the route distance, cruise altitude, OAT, wind, Zero Fuel Weight and Max Allowable GWT first.',
+      taxi: 'Taxi fuel (' + lb(res.taxiLb) + ') is more than the tanks hold (' + lb(res.capLb) + ').',
+      envelope: 'No fuel figure: this route goes outside the charted envelope at every fuel load that fits. Check the source charts.',
+      heavy: 'No fuel figure: too heavy for this route. Any fuel load big enough to make the trip puts the takeoff weight off the top of the charted envelope. Reduce payload and run again.',
+      nogs: 'No fuel figure: the headwind exceeds the cruise TAS, so the route can’t be flown as planned.',
+      'climb-only': 'No fuel figure: the route ends during the climb segment, before any cruise burn rate exists to set the reserve. Work this one by hand.',
+      solve: 'No fuel figure could be confirmed for this route. Check the inputs and the source charts.',
+      capacity: 'Not enough tank capacity. ' + (res.needLb
+        ? 'This route needs <strong>' + lb(res.needLb) + '</strong> at takeoff'
+          + (res.taxiLb ? ' (' + lb(res.needLb + res.taxiLb) + ' with taxi)' : '')
+          + '; the tanks hold ' + lb(res.capLb) + '.'
+        : 'Even full tanks (' + lb(res.capLb) + (res.taxiLb ? ', less ' + lb(res.taxiLb) + ' taxi' : '') + ') do not land with the reserve.')
+        + ' Fuel on Board was left as it was.'
+    }[res.reason] || 'No fuel figure.';
+    el.innerHTML = '<div class="fr-err">' + msg + '</div>';
+    return;
+  }
+
+  // Write the number into Fuel on Board (both units), then redraw the totals.
+  document.getElementById('fuel-lb').value = res.fuelLb;
+  syncFuelFromLb('fuel');
+  try { clampFuel(); } catch (e) {}
+  try { updateTotalWeight(); } catch (e) {}
+  try { ec225SaveInputs(); } catch (e) {}
+
+  let html = '<table>'
+    + '<tr><td>Trip fuel (climb included)</td><td class="v">' + lb(res.tripLb) + kg(res.tripLb) + '</td></tr>'
+    + '<tr><td>Reserve, ' + res.reserveMinutes + ' min at final-leg burn</td><td class="v">' + lb(res.reserveLb) + kg(res.reserveLb) + '</td></tr>'
+    + (res.contLb ? '<tr><td>Contingency</td><td class="v">' + lb(res.contLb) + kg(res.contLb) + '</td></tr>' : '')
+    + '<tr class="tot"><td><strong>Fuel on Board at Takeoff</strong></td><td class="v">' + lb(res.fuelLb) + kg(res.fuelLb) + '</td></tr>'
+    + (res.taxiLb
+        ? '<tr><td>Taxi</td><td class="v">' + lb(res.taxiLb) + kg(res.taxiLb) + '</td></tr>'
+          + '<tr class="tot"><td><strong>Ramp fuel</strong></td><td class="v">' + lb(res.rampLb) + kg(res.rampLb) + '</td></tr>'
+        : '')
+    + '</table>'
+    + '<div class="fr-note">Rounded up to the next 10 lb. Lands with ' + lb(res.landLb)
+    + ' (reserve ' + lb(res.reserveLb) + (res.contLb ? ' + contingency ' + lb(res.contLb) : '') + ').'
+    + ' Minimum fuel &mdash; add your own margin if you want more. Unusable fuel is not included.</div>';
+  if (res.overGwtLb > 0.5){
+    html += '<div class="fr-warn" style="margin-top:4px;">Takeoff weight with this fuel is '
+      + lb(res.overGwtLb) + ' over Max Allowable GWT. Offload at least that much payload '
+      + '(the fuel needed drops a little too &mdash; run again after).</div>';
+  }
+  el.innerHTML = html;
+}
 
 const EC225_CHART_FIGS = FIGURES;
 
